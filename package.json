@@ -1,0 +1,9 @@
+{
+  "name": "agenda-empresarias-sevillanas",
+  "version": "2.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Backend seguro para la agenda interna de Empresarias Sevillanas",
+  "engines": { "node": ">=24.0.0" },
+  "scripts": { "start": "node --disable-warning=ExperimentalWarning server.mjs" }
+}
