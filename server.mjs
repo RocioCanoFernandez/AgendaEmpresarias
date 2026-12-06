@@ -4,6 +4,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
+import { makeIcs } from './calendar.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const PUBLIC_DIR = path.join(HERE, 'dist');
@@ -488,6 +489,18 @@ async function handleApi(req, res, url) {
     } catch (e) { db.exec('ROLLBACK'); throw e; }
   }
 
+  const calendarMatch = url.pathname.match(/^\/api\/events\/([^/]+)\/calendar\.ics$/);
+  if (req.method === 'GET' && calendarMatch) {
+    const id = decodeURIComponent(calendarMatch[1]);
+    const row = db.prepare('SELECT * FROM events WHERE id=?').get(id);
+    if (!row) return error(res, 404, 'Event not found.', 'event_not_found');
+    const event = eventFromRow(row);
+    if (!canView(event, member)) return error(res, 404, 'Event not found.', 'event_not_found');
+    if (!event.exportable || event.status === 'CANCELLED') return error(res, 409, 'This event is unavailable for export.', 'not_exportable');
+    const calendar = makeIcs(event);
+    res.writeHead(200, { 'Content-Type': 'text/calendar; charset=utf-8', 'Content-Disposition': `attachment; filename="evento-${event.id}.ics"`, 'Cache-Control': 'private, no-store', 'X-Content-Type-Options': 'nosniff' });
+    res.end(calendar); return;
+  }
   if (req.method === 'GET' && url.pathname === '/api/admin/audit') {
     if (!isAdmin(member)) return error(res, 403, 'Solo administración puede consultar la trazabilidad.', 'forbidden');
     return jsonResponse(res, 200, { ok: true, entries: db.prepare('SELECT * FROM audit_log ORDER BY id DESC LIMIT 200').all() });

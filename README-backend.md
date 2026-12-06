@@ -21,6 +21,16 @@ El primer inicio crea el perfil administrativo solo si la base no contiene crede
 - Eventos reservados filtrados al leer agenda y detalle.
 - Auditoria de cambios relevantes.
 - Importacion inicial de miembros, eventos y respuestas desde el webhook existente, bajo accion administrativa. La importacion no elimina filas del origen.
+- Exportacion iCalendar con UID persistente por evento, zona `Europe/Madrid`, reglas CET/CEST, fechas de fin exclusivas para todo el día, eventos nocturnos, escape y plegado RFC 5545.
+- Dependencia `add-to-calendar-button` fijada a `3.7.0`; el componente visual y la descarga de respaldo deben conectarse al frontend antes de habilitar el cambio.
+
+## Calendario y licencia
+
+El proyecto actual es una página JavaScript estática sin bundler. La librería elegida se distribuye como Web Component y funciona con HTML/JavaScript nativo, por lo que su integración no requiere migrar a React ni añadir un sistema de compilación. Se fija la versión exacta 3.7.0 para evitar cambios inesperados.
+
+La licencia del paquete es Elastic License 2.0 (ELv2), no una licencia aprobada por OSI. Permite el uso interno previsto si la asociación no ofrece la librería como servicio alojado o gestionado para terceros y conserva sus avisos. El paquete instalado conserva `LICENSE.txt` dentro de `node_modules/add-to-calendar-button`. No se elimina su marca por defecto. Si el producto pasa a ofrecerse fuera de la asociación como servicio, revisar la licencia antes.
+
+La aplicación no debe enviar a Google, Microsoft o Yahoo datos de asistentes ni información interna confidencial. La exportación es puntual y se acompaña con el aviso de que cambios posteriores se consultan en la agenda.
 
 ## Migracion de datos
 
@@ -45,5 +55,9 @@ No se ha integrado aun la interfaz de inicio de sesion y permisos, el boton de c
 - `BOOTSTRAP_ADMIN_PASSWORD` (14 caracteres minimo; almacenada con scrypt)
 - `BOOTSTRAP_ADMIN_ID`, `BOOTSTRAP_ADMIN_NAME`
 - `LEGACY_N8N_DATA_URL` (solo para importacion administrativa inicial)
+
+## Verificacion local
+
+`npm test` comprueba la generación de .ics para eventos de un día y varios días, eventos nocturnos, zona horaria, identificador estable, caracteres españoles y plegado de líneas. La API requiere una prueba de integración en Docker/EasyPanel porque el entorno de desarrollo puede bloquear conexiones de red de bucle local.
 
 La base incluye datos y metadatos personales: limitar los respaldos al equipo autorizado y conservarlos segun la politica de la asociacion.
