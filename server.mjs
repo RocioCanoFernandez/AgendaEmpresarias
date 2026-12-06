@@ -175,13 +175,33 @@ function checkOrigin(req) {
   return APP_ORIGIN ? origin === APP_ORIGIN : origin === `https://${req.headers.host}`;
 }
 function parseIsoDate(value, label) {
-  if (!/^\d{4}-\d{2}-\d{2}$/.test(String(value || ''))) throw Object.assign(new Error(`${label}: usa el formato AAAA-MM-DD.`), { status: 400 });
-  return value;
+  const date = String(value || '');
+  const timestamp = Date.parse(date + 'T00:00:00Z');
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(date) || Number.isNaN(timestamp) || new Date(timestamp).toISOString().slice(0, 10) !== date) throw Object.assign(new Error(label + ': use a valid date in YYYY-MM-DD format.'), { status: 400 });
+  return date;
 }
 function parseTime(value) {
   if (value == null || value === '') return null;
   if (!/^([01]\d|2[0-3]):[0-5]\d$/.test(String(value))) throw Object.assign(new Error('La hora debe tener formato HH:MM.'), { status: 400 });
   return value;
+}
+function validateEventInput(input, old = null) {
+  const visibility = String(input.visibility ?? old?.visibility ?? 'GENERAL');
+  const status = String(input.status ?? old?.status ?? 'CONFIRMED');
+  if (!['GENERAL', 'RESTRICTED'].includes(visibility)) throw Object.assign(new Error('Event visibility is invalid.'), { status: 400 });
+  if (!['CONFIRMED', 'PROPOSED', 'CANCELLED', 'FINISHED'].includes(status)) throw Object.assign(new Error('Event status is invalid.'), { status: 400 });
+  const allowedGroups = new Set(['ALL_BOARD', 'EXECUTIVE_COMMITTEE', 'PRESIDENT', 'PRESIDENT_AND_VICEPRESIDENTS', 'VICEPRESIDENTS', 'VOCALIAS']);
+  const list = (key, previous = []) => input[key] === undefined ? previous : [...new Set((Array.isArray(input[key]) ? input[key] : []).map(String).filter(Boolean))];
+  const groups = list('eligibleGroups', safeJson(old?.eligible_groups, ['ALL_BOARD']));
+  if (groups.some(group => !allowedGroups.has(group))) throw Object.assign(new Error('Event eligibility group is invalid.'), { status: 400 });
+  const memberIds = [...new Set([...list('eligibleMemberIds', safeJson(old?.eligible_member_ids)), ...list('primaryMemberIds', safeJson(old?.primary_member_ids)), ...list('substituteMemberIds', safeJson(old?.substitute_member_ids)), ...list('approverMemberIds', safeJson(old?.approver_member_ids))])];
+  for (const id of memberIds) if (!db.prepare('SELECT 1 FROM members WHERE id=? AND active=1').get(id)) throw Object.assign(new Error('An event references an inactive or unknown member.'), { status: 400 });
+  const roles = list('approverRoleKeys', safeJson(old?.approver_role_keys));
+  if (roles.some(role => !Object.hasOwn(ROLE_DEFAULTS, role))) throw Object.assign(new Error('Event approver role is invalid.'), { status: 400 });
+  const url = String(input.url ?? old?.event_url ?? '').trim();
+  if (url) { try { if (new URL(url).protocol !== 'https:') throw new Error(); } catch { throw Object.assign(new Error('Event URL must use HTTPS.'), { status: 400 }); } }
+  const id = String(input.id ?? old?.id ?? '');
+  if (id && !/^[A-Za-z0-9._-]{1,120}$/.test(id)) throw Object.assign(new Error('Event identifier is invalid.'), { status: 400 });
 }
 function eventFromRow(row) {
   return {
@@ -419,7 +439,7 @@ async function handleApi(req, res, url) {
   }
   if (req.method === 'POST' && url.pathname === '/api/events') {
     if (!hasPermission(member, 'manageEvents')) return error(res, 403, 'No tienes permiso para crear eventos.', 'forbidden');
-    const body = await readJson(req); const row = normalizeEventInput(body, member);
+    const body = await readJson(req); validateEventInput(body); const row = normalizeEventInput(body, member);
     saveEvent(row); audit(member, 'create_event', 'event', row.id);
     return jsonResponse(res, 201, { ok: true, event: eventFromRow(db.prepare('SELECT * FROM events WHERE id=?').get(row.id)) });
   }
@@ -428,7 +448,7 @@ async function handleApi(req, res, url) {
     if (!hasPermission(member, 'manageEvents')) return error(res, 403, 'No tienes permiso para editar eventos.', 'forbidden');
     const id = decodeURIComponent(eventMatch[1]); const old = db.prepare('SELECT * FROM events WHERE id=?').get(id);
     if (!old) return error(res, 404, 'No se encontró el evento.', 'event_not_found');
-    const row = normalizeEventInput(await readJson(req), member, old); saveEvent(row);
+    const body = await readJson(req); validateEventInput(body, old); const row = normalizeEventInput(body, member, old); saveEvent(row);
     audit(member, 'update_event', 'event', id); return jsonResponse(res, 200, { ok: true, event: eventFromRow(db.prepare('SELECT * FROM events WHERE id=?').get(id)) });
   }
   if (eventMatch && req.method === 'DELETE') {
@@ -499,7 +519,8 @@ async function handleApi(req, res, url) {
     if (!canView(event, member)) return error(res, 404, 'Event not found.', 'event_not_found');
     if (!event.exportable || event.status === 'CANCELLED') return error(res, 409, 'This event is unavailable for export.', 'not_exportable');
     const calendar = makeIcs(event);
-    res.writeHead(200, { 'Content-Type': 'text/calendar; charset=utf-8', 'Content-Disposition': `attachment; filename="evento-${event.id}.ics"`, 'Cache-Control': 'private, no-store', 'X-Content-Type-Options': 'nosniff' });
+    const safeFileId = Buffer.from(String(event.id), 'utf8').toString('base64url');
+    res.writeHead(200, { 'Content-Type': 'text/calendar; charset=utf-8', 'Content-Disposition': `attachment; filename="evento-${safeFileId}.ics"`, 'Cache-Control': 'private, no-store', 'X-Content-Type-Options': 'nosniff' });
     res.end(calendar); return;
   }
   if (req.method === 'GET' && url.pathname === '/api/admin/audit') {
