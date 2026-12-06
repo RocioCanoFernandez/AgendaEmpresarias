@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { makeIcs } from '../calendar.mjs';
+import { makeIcs } from './calendar.mjs';
 
 const event = {
   id: 'evt-123', title: 'Reunión: Acción, niñas y café', description: 'Línea uno\nLínea dos; sí',
@@ -36,10 +36,11 @@ test('ajusta un evento nocturno al día siguiente y mantiene UID estable', () =>
   assert.equal(first.match(/UID:([^\r\n]+)/)[1], second.match(/UID:([^\r\n]+)/)[1]);
 });
 
-test('escapa caracteres RFC 5545 y pliega líneas por bytes UTF-8', () => {
-  const ics = makeIcs({ ...event, title: 'Árboles, acción; ñ', description: 'A'.repeat(100) });
+test('escapa caracteres RFC 5545, omite notas internas y pliega líneas por bytes UTF-8', () => {
+  const ics = makeIcs({ ...event, title: 'Árboles, acción; ñ', location: 'A'.repeat(100), description: 'No exportar: nota interna' });
   assert.match(ics, /SUMMARY:Árboles\\, acción\\; ñ/);
-  assert.match(ics, /DESCRIPTION:AAAAAAAAA+\r\n /);
+  assert.match(ics, /LOCATION:A{1,75}\r\n /);
+  assert.doesNotMatch(ics, /DESCRIPTION:/);
   for (const line of ics.split('\r\n')) assert.ok(Buffer.byteLength(line, 'utf8') <= 75);
 });
 

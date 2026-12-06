@@ -27,7 +27,7 @@ export function makeIcs(event) {
     'BEGIN:VTIMEZONE', 'TZID:Europe/Madrid', 'BEGIN:STANDARD', 'DTSTART:19701025T030000', 'RRULE:FREQ=YEARLY;BYMONTH=10;BYDAY=-1SU', 'TZOFFSETFROM:+0200', 'TZOFFSETTO:+0100', 'TZNAME:CET', 'END:STANDARD', 'BEGIN:DAYLIGHT', 'DTSTART:19700329T020000', 'RRULE:FREQ=YEARLY;BYMONTH=3;BYDAY=-1SU', 'TZOFFSETFROM:+0100', 'TZOFFSETTO:+0200', 'TZNAME:CEST', 'END:DAYLIGHT', 'END:VTIMEZONE',
     'BEGIN:VEVENT', `UID:${event.id}@empresariassevillanas.es`, `DTSTAMP:${now}`, `SUMMARY:${escapeIcs(event.title)}`
   ];
-  if (event.description) lines.push(`DESCRIPTION:${escapeIcs(event.description)}`);
+  // Deliberately omit internal event notes from exports; legacy observations may be sensitive.
   if (event.location) lines.push(`LOCATION:${escapeIcs(event.location)}`);
 
   if (event.allDay) {

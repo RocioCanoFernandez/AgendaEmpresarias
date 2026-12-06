@@ -236,6 +236,7 @@ function normalizeEventInput(input, actor, old = null) {
   const endDate = input.endDate ? parseIsoDate(input.endDate, 'Fecha de fin') : (input.endDate === null ? null : old?.endDate || startDate);
   if (endDate && endDate < startDate) throw Object.assign(new Error('La fecha de fin no puede ser anterior a la de inicio.'), { status: 400 });
   const maxSeats = input.maxSeats === '' || input.maxSeats == null ? null : Number(input.maxSeats);
+  const visibility = String(input.visibility ?? old?.visibility ?? 'GENERAL');
   if (maxSeats !== null && (!Number.isInteger(maxSeats) || maxSeats < 1 || maxSeats > 500)) throw Object.assign(new Error('El límite de plazas debe ser un número entre 1 y 500.'), { status: 400 });
   const arr = (key, previous = []) => input[key] === undefined ? previous : [...new Set((Array.isArray(input[key]) ? input[key] : []).map(String).filter(Boolean))];
   return {
@@ -249,8 +250,8 @@ function normalizeEventInput(input, actor, old = null) {
     location: String(input.location ?? old?.location ?? '').slice(0, 500),
     event_url: String(input.url ?? old?.event_url ?? ''),
     status: String(input.status ?? old?.status ?? 'CONFIRMED'),
-    visibility: String(input.visibility ?? old?.visibility ?? 'GENERAL'),
-    exportable: (input.exportable ?? Boolean(old?.exportable ?? true)) ? 1 : 0,
+    visibility,
+    exportable: (input.exportable ?? Boolean(old?.exportable ?? (visibility !== 'RESTRICTED'))) ? 1 : 0,
     max_seats: maxSeats,
     eligible_groups: JSON.stringify(arr('eligibleGroups', safeJson(old?.eligible_groups, ['ALL_BOARD']))),
     eligible_member_ids: JSON.stringify(arr('eligibleMemberIds', safeJson(old?.eligible_member_ids))),
