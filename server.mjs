@@ -476,6 +476,8 @@ async function handleApi(req, res, url) {
     const response = await fetch(legacyUrl, { headers: { Accept: 'application/json' }, signal: AbortSignal.timeout(20000) });
     if (!response.ok) return error(res, 502, `La lectura histórica respondió HTTP ${response.status}.`, 'legacy_import_failed');
     const payload = await response.json();
+    const backupName = `legacy-import-backup-${new Date().toISOString().replace(/[:.]/g, '-')}.json`;
+    fs.writeFileSync(path.join(DATA_DIR, backupName), JSON.stringify(payload, null, 2), { flag: 'wx', mode: 0o600 });
     const tx = db.prepare('BEGIN IMMEDIATE'); tx.run();
     try {
       for (const row of payload.equipo || []) if (row.id_integrante) upsertMember(row);
@@ -497,7 +499,7 @@ async function handleApi(req, res, url) {
       }
       applyEventManagerOverrides();
       db.exec('COMMIT'); audit(member, 'import_legacy', 'database', null, { events: (payload.eventos || []).length, members: (payload.equipo || []).length });
-      return jsonResponse(res, 200, { ok: true, imported: { events: (payload.eventos || []).length, members: (payload.equipo || []).length, attendance: (payload.respuestas || []).length } });
+      return jsonResponse(res, 200, { ok: true, backupFile: backupName, imported: { events: (payload.eventos || []).length, members: (payload.equipo || []).length, attendance: (payload.respuestas || []).length } });
     } catch (e) { db.exec('ROLLBACK'); throw e; }
   }
   if (req.method === 'POST' && url.pathname.match(/^\/api\/admin\/members\/[^/]+\/credentials$/)) {
