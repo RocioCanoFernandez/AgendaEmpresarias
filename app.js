@@ -295,7 +295,7 @@ document.addEventListener('DOMContentLoaded', async () => {
         await api(`/api/admin/members/${encodeURIComponent(memberId)}/credentials`, { method:'POST', body:JSON.stringify({ password }) });
         row.querySelector('[data-password]').value = '';
       }
-      await loadAdminMembers(); await loadEligibleMembers(); message('Cambios de acceso guardados.', 'success');
+      await loadAdminMembers(); await loadEligibleMembers(); message(button.dataset.adminAction === 'save-member' ? 'Rol y estado guardados. Los permisos individuales se conservan.' : 'Contraseña individual guardada correctamente.', 'success');
     } catch (error) { message(error.message, 'error'); }
   });
   $('admin-members').addEventListener('change', async event => {
