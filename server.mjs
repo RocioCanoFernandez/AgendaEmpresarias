@@ -497,9 +497,9 @@ async function handleApi(req, res, url) {
     const id = decodeURIComponent(url.pathname.split('/')[4]); const body = await readJson(req);
     const password = String(body.password || '');
     if (password.length < 14 || password.length > 200) return error(res, 400, 'La contraseña temporal debe tener al menos 14 caracteres.', 'weak_password');
-    const target = db.prepare('SELECT id FROM members WHERE id=? AND active=1').get(id);
+    const target = db.prepare('SELECT id,role_key FROM members WHERE id=? AND active=1').get(id);
     if (!target) return error(res, 404, 'No se encontró la integrante.', 'member_not_found');
-    const { salt, hash } = passwordHash(password);
+    if (target.role_key === 'SYSTEM_ADMIN') return error(res, 403, 'La cuenta de administración del sistema está protegida.', 'protected_system_admin'); const { salt, hash } = passwordHash(password);
     db.prepare('UPDATE members SET password_salt=?,password_hash=?,updated_at=? WHERE id=?').run(salt, hash, new Date().toISOString(), id);
     db.prepare('DELETE FROM sessions WHERE member_id=?').run(id);
     audit(member, 'set_credentials', 'member', id);
@@ -527,7 +527,7 @@ async function handleApi(req, res, url) {
   if (req.method === 'PUT' && url.pathname === '/api/admin/member-permissions') {
     if (!isAdmin(member)) return error(res, 403, 'Solo administración puede configurar permisos individuales.', 'forbidden');
     const body = await readJson(req);
-    if (!db.prepare('SELECT 1 FROM members WHERE id=?').get(body.memberId) || !Object.keys(ROLE_DEFAULTS.PRESIDENT).includes(body.permission) || typeof body.allowed !== 'boolean') return error(res, 400, 'La configuración individual no es válida.', 'invalid_permission');
+    const target = db.prepare('SELECT role_key FROM members WHERE id=?').get(body.memberId); if (!target || !Object.keys(ROLE_DEFAULTS.PRESIDENT).includes(body.permission) || typeof body.allowed !== 'boolean') return error(res, 400, 'La configuración individual no es válida.', 'invalid_permission'); if (target.role_key === 'SYSTEM_ADMIN') return error(res, 403, 'La cuenta de administración del sistema está protegida.', 'protected_system_admin');
     db.prepare(`INSERT INTO member_permission_overrides(member_id,permission,allowed) VALUES(?,?,?) ON CONFLICT(member_id,permission) DO UPDATE SET allowed=excluded.allowed`).run(body.memberId, body.permission, body.allowed ? 1 : 0);
     audit(member, 'set_member_permission', 'member', body.memberId, { permission: body.permission, allowed: body.allowed });
     return jsonResponse(res, 200, { ok: true });
