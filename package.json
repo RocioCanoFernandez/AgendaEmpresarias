@@ -1,0 +1,15 @@
+{
+  "name": "agenda-empresarias-sevillanas",
+  "version": "2.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Agenda interna de Empresarias Sevillanas",
+  "engines": { "node": ">=24.0.0" },
+  "scripts": {
+    "start": "node --disable-warning=ExperimentalWarning server.mjs",
+    "test": "node --test calendar.test.mjs policy.test.mjs media.test.mjs"
+  },
+  "dependencies": {
+    "add-to-calendar-button": "3.7.0"
+  }
+}
