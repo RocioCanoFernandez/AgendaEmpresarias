@@ -409,17 +409,7 @@ function applyEventManagerOverrides() {
   }
 }
 
-function defaultRoleAccess() {
-  const adminEmail = process.env.BOOTSTRAP_ADMIN_EMAIL?.trim().toLowerCase();
-  const adminPassword = process.env.BOOTSTRAP_ADMIN_PASSWORD;
-  const adminId = process.env.BOOTSTRAP_ADMIN_ID || 'ADMIN-001';
-  const adminName = process.env.BOOTSTRAP_ADMIN_NAME || 'Administración de Agenda';
-  if (!adminEmail || !adminPassword || db.prepare('SELECT COUNT(*) AS n FROM members WHERE password_hash IS NOT NULL').get().n) return;
-  const { salt, hash } = passwordHash(adminPassword);
-  db.prepare(`INSERT INTO members(id,name,email,role_key,active,password_salt,password_hash) VALUES(?,?,?,?,1,?,?)
-    ON CONFLICT(id) DO UPDATE SET email=excluded.email,role_key='PRESIDENT',password_salt=excluded.password_salt,password_hash=excluded.password_hash,active=1`)
-    .run(adminId, adminName, adminEmail, 'SYSTEM_ADMIN', salt, hash);
-}
+function defaultRoleAccess() { const adminEmail = process.env.BOOTSTRAP_ADMIN_EMAIL?.trim().toLowerCase(); const adminPassword = process.env.BOOTSTRAP_ADMIN_PASSWORD; const adminId = process.env.BOOTSTRAP_ADMIN_ID || 'ADMIN-001'; const adminName = process.env.BOOTSTRAP_ADMIN_NAME || 'Administración de Agenda'; const resetId = process.env.BOOTSTRAP_ADMIN_RESET?.trim(); const resetAlreadyApplied = resetId && db.prepare("SELECT 1 FROM audit_log WHERE action='bootstrap_admin_reset' AND entity_id=? AND details=?").get(adminId, JSON.stringify({ resetId })); const forceReset = Boolean(resetId && !resetAlreadyApplied); const hasCredentials = db.prepare('SELECT COUNT(*) AS n FROM members WHERE password_hash IS NOT NULL').get().n > 0; if (!adminEmail || !adminPassword || (hasCredentials && !forceReset)) return; if (adminPassword.length < 14 || adminPassword.length > 200) { console.error('Bootstrap administrator password must contain 14 to 200 characters.'); return; } const { salt, hash } = passwordHash(adminPassword); const now = new Date().toISOString(); db.prepare(`INSERT INTO members(id,name,email,role_key,active,password_salt,password_hash,updated_at) VALUES(?,?,?,?,1,?,?,?) ON CONFLICT(id) DO UPDATE SET role_key='SYSTEM_ADMIN',password_salt=excluded.password_salt,password_hash=excluded.password_hash,active=1,updated_at=excluded.updated_at`).run(adminId, adminName, adminEmail, 'SYSTEM_ADMIN', salt, hash, now); if (forceReset) db.prepare(`INSERT INTO audit_log(actor_id,action,entity_type,entity_id,details,created_at) VALUES(NULL,'bootstrap_admin_reset','member',?,?,?)`).run(adminId, JSON.stringify({ resetId }), now); }
 
 const loginAttempts = new Map();
 function loginAllowed(ip) {
