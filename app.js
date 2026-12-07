@@ -178,16 +178,17 @@ const roleOptions = [
 async function loadAdminMembers() {
   if (!state.permissions.manageUsers) return;
   const result = await api('/api/team');
-  $('admin-members').innerHTML = result.members.map(person => `<article class="event" data-member-row="${escapeHtml(person.id)}">
+  $('admin-members').innerHTML = result.members.map(person => `<article class="event" data-member-row="${escapeHtml(person.id)}" data-system-admin="${person.role_key === 'SYSTEM_ADMIN'}">
     <div class="toolbar"><strong>${escapeHtml(person.name)} <span class="muted">(${escapeHtml(person.id)})</span></strong><label><input data-active type="checkbox" ${person.active ? 'checked' : ''} style="width:auto"> Activa</label></div>
-    <div class="grid"><label>Rol<select data-role>${roleOptions.map(([value,label]) => `<option value="${value}" ${person.role_key === value ? 'selected' : ''}>${label}</option>`).join('')}</select></label>
+    <div class="grid"><label>Rol<select data-role>${person.role_key === 'SYSTEM_ADMIN' ? '<option value="SYSTEM_ADMIN" selected>Administración del sistema</option>' : ''}${roleOptions.map(([value,label]) => `<option value="${value}" ${person.role_key === value ? 'selected' : ''}>${label}</option>`).join('')}</select></label>
     <label>Nueva contraseña individual<input data-password type="password" minlength="14" autocomplete="new-password" placeholder="Mínimo 14 caracteres"></label></div>
     <div class="actions"><button data-admin-action="save-member" type="button">Guardar rol y estado</button><button class="secondary" data-admin-action="set-password" type="button">Guardar contraseña</button>
     <label><input data-permission="manageEvents" type="checkbox" ${person.permissions.manageEvents ? 'checked' : ''} style="width:auto"> Puede gestionar eventos</label>
     <label><input data-permission="approveAttendance" type="checkbox" ${person.permissions.approveAttendance ? 'checked' : ''} style="width:auto"> Puede confirmar asistencias</label>
     <label><input data-permission="uploadMedia" type="checkbox" ${person.permissions.uploadMedia ? 'checked' : ''} style="width:auto"> Puede subir material audiovisual</label>
     <label><input data-permission="linkDriveFolder" type="checkbox" ${person.permissions.linkDriveFolder ? 'checked' : ''} style="width:auto"> Puede vincular carpetas históricas</label></div>
-    <small class="muted">${person.hasCredentials ? 'Tiene credenciales' : 'Pendiente de configurar credenciales'}</small></article>`).join('') || '<p class="muted">No hay integrantes importadas.</p>';
+    <small class="muted">${person.hasCredentials ? 'Tiene credenciales' : 'Pendiente de configurar credenciales'}</small>${person.role_key === 'SYSTEM_ADMIN' ? '<small class="muted">Cuenta de administración del sistema protegida; estos controles están desactivados.</small>' : ''}</article>`).join('') || '<p class="muted">No hay integrantes importadas.</p>';
+  document.querySelectorAll('[data-system-admin="true"] input, [data-system-admin="true"] select, [data-system-admin="true"] button').forEach(control => { control.disabled = true; });
 }
 function showApp() {
   $('login').classList.add('hidden'); $('app').classList.remove('hidden'); $('logout').classList.remove('hidden');
