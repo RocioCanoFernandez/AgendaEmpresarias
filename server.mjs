@@ -34,8 +34,8 @@ const ROLE_DEFAULTS = {
   SECRETARY: { viewEvents: true, manageEvents: false, approveAttendance: false, manageUsers: false, uploadMedia: true, linkDriveFolder: false },
   TREASURER: { viewEvents: true, manageEvents: false, approveAttendance: false, manageUsers: false, uploadMedia: true, linkDriveFolder: false },
   BOARD_MEMBER: { viewEvents: true, manageEvents: false, approveAttendance: false, manageUsers: false, uploadMedia: true, linkDriveFolder: false },
-  TECHNICAL: { viewEvents: true, manageEvents: true, approveAttendance: true, manageUsers: false, uploadMedia: true, linkDriveFolder: true },
-  SYSTEM_ADMIN: { viewEvents: true, manageEvents: true, approveAttendance: true, manageUsers: true, uploadMedia: true, linkDriveFolder: true }
+  TECHNICAL: { viewEvents: true, manageEvents: false, approveAttendance: true, manageUsers: false, uploadMedia: true, linkDriveFolder: true },
+  SYSTEM_ADMIN: { viewEvents: true, manageEvents: false, approveAttendance: true, manageUsers: true, uploadMedia: true, linkDriveFolder: true }
 };
 
 db.exec(`
@@ -206,6 +206,12 @@ function parseTime(value) {
   if (!/^([01]\d|2[0-3]):[0-5]\d$/.test(String(value))) throw Object.assign(new Error('La hora debe tener formato HH:MM.'), { status: 400 });
   return value;
 }
+function parseLegacyTime(value) {
+  if (value == null || String(value).trim() === '') return null;
+  const match = String(value).trim().match(/^(\d{1,2}):([0-5]\d)(?::[0-5]\d)?$/);
+  if (!match || Number(match[1]) > 23) throw Object.assign(new Error('La hoja contiene una hora no válida.'), { status: 400 });
+  return `${String(match[1]).padStart(2, '0')}:${match[2]}`;
+}
 function validateEventInput(input, old = null) {
   const visibility = String(input.visibility ?? old?.visibility ?? 'GENERAL');
   const status = String(input.status ?? old?.status ?? 'CONFIRMED');
@@ -373,13 +379,34 @@ function upsertMember(row) {
 }
 function mapRole(value) {
   const v = String(value || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase();
-  if (v.includes('president')) return 'PRESIDENT';
   if (v.includes('instituc')) return 'VP_INSTITUTIONAL';
   if (v.includes('comunic')) return 'VP_COMMUNICATION';
+  if (v.includes('president')) return 'PRESIDENT';
   if (v.includes('secretar')) return 'SECRETARY';
   if (v.includes('tesorer')) return 'TREASURER';
   if (v.includes('tecnic')) return 'TECHNICAL';
   return 'BOARD_MEMBER';
+}
+
+function ensureConfiguredTechnicalMember() {
+  const id = process.env.TECHNICAL_MEMBER_ID?.trim();
+  const name = process.env.TECHNICAL_MEMBER_NAME?.trim();
+  if (!id || !name) return;
+  const existing = db.prepare('SELECT id FROM members WHERE id=?').get(id);
+  if (existing) {
+    db.prepare("UPDATE members SET name=?,role_key='TECHNICAL',active=1,updated_at=? WHERE id=?")
+      .run(name, new Date().toISOString(), id);
+  } else {
+    upsertMember({ id_integrante: id, nombre_apellidos: name, cargo: 'Técnica' });
+  }
+}
+
+function applyEventManagerOverrides() {
+  const allowed = new Set(String(process.env.EVENT_MANAGER_MEMBER_IDS || '').split(',').map(id => id.trim()).filter(Boolean));
+  for (const { id } of db.prepare('SELECT id FROM members WHERE active=1').all()) {
+    db.prepare(`INSERT INTO member_permission_overrides(member_id,permission,allowed) VALUES(?,'manageEvents',?)
+      ON CONFLICT(member_id,permission) DO UPDATE SET allowed=excluded.allowed`).run(id, allowed.has(id) ? 1 : 0);
+  }
 }
 
 function defaultRoleAccess() {
@@ -452,11 +479,12 @@ async function handleApi(req, res, url) {
     const tx = db.prepare('BEGIN IMMEDIATE'); tx.run();
     try {
       for (const row of payload.equipo || []) if (row.id_integrante) upsertMember(row);
+      ensureConfiguredTechnicalMember();
       for (const row of payload.eventos || []) if (row.id_evento) {
         const old = db.prepare('SELECT * FROM events WHERE id=?').get(String(row.id_evento));
         const normalized = normalizeEventInput({ id: row.id_evento, title: row.titulo, organizer: row.organizador,
-          type: row.tipo_evento, startDate: row.fecha_inicio, startTime: row.hora_inicio,
-          endDate: row.fecha_fin, endTime: row.hora_fin, location: row.lugar, url: row.enlace_evento,
+          type: row.tipo_evento, startDate: row.fecha_inicio, startTime: parseLegacyTime(row.hora_inicio),
+          endDate: row.fecha_fin, endTime: parseLegacyTime(row.hora_fin), location: row.lugar, url: row.enlace_evento,
           maxSeats: row.plazas_representacion, status: String(row.estado || '').toUpperCase() === 'CANCELADO' ? 'CANCELLED' : 'CONFIRMED',
           description: row.observaciones, eligibleGroups: [] }, member, old);
         saveEvent(normalized);
@@ -467,7 +495,8 @@ async function handleApi(req, res, url) {
           VALUES(?,?,?,?,?,?,?) ON CONFLICT(event_id,member_id) DO NOTHING`).run(crypto.randomUUID(), String(row.id_evento), String(row.id_integrante), status,
           String(row.fecha_respuesta || new Date().toISOString()), new Date().toISOString(), String(row.observaciones || ''));
       }
-      tx.run(); audit(member, 'import_legacy', 'database', null, { events: (payload.eventos || []).length, members: (payload.equipo || []).length });
+      applyEventManagerOverrides();
+      db.exec('COMMIT'); audit(member, 'import_legacy', 'database', null, { events: (payload.eventos || []).length, members: (payload.equipo || []).length });
       return jsonResponse(res, 200, { ok: true, imported: { events: (payload.eventos || []).length, members: (payload.equipo || []).length, attendance: (payload.respuestas || []).length } });
     } catch (e) { db.exec('ROLLBACK'); throw e; }
   }
