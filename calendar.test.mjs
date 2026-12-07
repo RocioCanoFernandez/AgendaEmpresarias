@@ -44,6 +44,12 @@ test('escapa caracteres RFC 5545, omite notas internas y pliega líneas por byte
   for (const line of ics.split('\r\n')) assert.ok(Buffer.byteLength(line, 'utf8') <= 75);
 });
 
+test('solo exporta la descripción marcada expresamente como apta para calendarios', () => {
+  const ics = makeIcs({ ...event, description: 'Nota interna confidencial', calendarDescription: 'Reuni\u00f3n abierta para asociadas' });
+  assert.ok(ics.includes('DESCRIPTION:Reuni\u00f3n abierta para asociadas'));
+  assert.ok(!ics.includes('Nota interna confidencial'));
+});
+
 test('no inventa una duración si falta la hora final', () => {
   const ics = makeIcs({ ...event, endTime: null });
   assert.match(ics, /DTSTART;TZID=Europe\/Madrid:20270328T033000/);

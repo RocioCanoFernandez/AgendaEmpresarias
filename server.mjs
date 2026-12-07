@@ -5,6 +5,8 @@ import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
 import { makeIcs } from './calendar.mjs';
+import { isEventEligible, attendanceTransition, activeSeatCount } from './policy.mjs';
+import { safeMediaName, mediaTypeFor, validMediaHeader, mediaFolderName } from './media.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const PUBLIC_DIR = path.join(HERE, 'dist');
@@ -14,15 +16,19 @@ const PORT = Number(process.env.PORT || 3000);
 const APP_ORIGIN = process.env.APP_ORIGIN || '';
 const SESSION_TTL_MS = 12 * 60 * 60 * 1000;
 const MAX_JSON_BYTES = 1024 * 1024;
+const MAX_MEDIA_BYTES = Math.max(1, Number(process.env.MAX_MEDIA_MB || 100)) * 1024 * 1024;
+const MAX_MEDIA_CHUNK_BYTES = 4 * 1024 * 1024;
+const UPLOAD_DIR = path.join(DATA_DIR, 'pending-media');
 const COOKIE_NAME = 'agenda_session';
 const TZ = 'Europe/Madrid';
 
 fs.mkdirSync(DATA_DIR, { recursive: true });
+fs.mkdirSync(UPLOAD_DIR, { recursive: true });
 const db = new DatabaseSync(DB_PATH);
 db.exec('PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;');
 
 const ROLE_DEFAULTS = {
-  PRESIDENT: { viewEvents: true, manageEvents: true, approveAttendance: true, manageUsers: false, uploadMedia: true, linkDriveFolder: false },
+  PRESIDENT: { viewEvents: true, manageEvents: false, approveAttendance: true, manageUsers: false, uploadMedia: true, linkDriveFolder: false },
   VP_INSTITUTIONAL: { viewEvents: true, manageEvents: false, approveAttendance: false, manageUsers: false, uploadMedia: true, linkDriveFolder: false },
   VP_COMMUNICATION: { viewEvents: true, manageEvents: false, approveAttendance: false, manageUsers: false, uploadMedia: true, linkDriveFolder: true },
   SECRETARY: { viewEvents: true, manageEvents: false, approveAttendance: false, manageUsers: false, uploadMedia: true, linkDriveFolder: false },
@@ -52,7 +58,7 @@ db.exec(`
   );
   CREATE TABLE IF NOT EXISTS events (
     id TEXT PRIMARY KEY, title TEXT NOT NULL, organizer TEXT NOT NULL DEFAULT '',
-    event_type TEXT NOT NULL DEFAULT 'Institucional', description TEXT NOT NULL DEFAULT '',
+    event_type TEXT NOT NULL DEFAULT 'Institucional', description TEXT NOT NULL DEFAULT '', calendar_description TEXT NOT NULL DEFAULT '',
     start_date TEXT NOT NULL, start_time TEXT, end_date TEXT, end_time TEXT,
     all_day INTEGER NOT NULL DEFAULT 0, location TEXT NOT NULL DEFAULT '',
     event_url TEXT NOT NULL DEFAULT '', status TEXT NOT NULL DEFAULT 'CONFIRMED',
@@ -79,11 +85,26 @@ db.exec(`
     original_name TEXT NOT NULL, mime_type TEXT NOT NULL, size_bytes INTEGER NOT NULL,
     uploaded_by TEXT NOT NULL REFERENCES members(id), uploaded_at TEXT NOT NULL, upload_status TEXT NOT NULL
   );
+  CREATE TABLE IF NOT EXISTS drive_upload_sessions (
+    id TEXT PRIMARY KEY, event_id TEXT NOT NULL REFERENCES events(id), member_id TEXT NOT NULL REFERENCES members(id),
+    original_name TEXT NOT NULL, extension TEXT NOT NULL, mime_type TEXT NOT NULL, size_bytes INTEGER NOT NULL,
+    received_bytes INTEGER NOT NULL DEFAULT 0, status TEXT NOT NULL DEFAULT 'UPLOADING',
+    created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+  );
   CREATE TABLE IF NOT EXISTS audit_log (
     id INTEGER PRIMARY KEY AUTOINCREMENT, actor_id TEXT, action TEXT NOT NULL,
     entity_type TEXT NOT NULL, entity_id TEXT, details TEXT NOT NULL DEFAULT '{}', created_at TEXT NOT NULL
   );
 `);
+
+if (!db.prepare('PRAGMA table_info(events)').all().some(column => column.name === 'calendar_description')) {
+  db.exec("ALTER TABLE events ADD COLUMN calendar_description TEXT NOT NULL DEFAULT ''");
+}
+const staleUploads = db.prepare(`SELECT id FROM drive_upload_sessions WHERE status='UPLOADING' AND updated_at < ?`).all(new Date(Date.now() - 48 * 60 * 60 * 1000).toISOString());
+for (const upload of staleUploads) {
+  if (/^[0-9a-f-]{36}$/i.test(upload.id)) fs.rmSync(path.join(UPLOAD_DIR, upload.id), { force: true });
+  db.prepare('DELETE FROM drive_upload_sessions WHERE id=?').run(upload.id);
+}
 
 for (const [role, permissions] of Object.entries(ROLE_DEFAULTS)) {
   for (const [permission, allowed] of Object.entries(permissions)) {
@@ -192,7 +213,7 @@ function validateEventInput(input, old = null) {
   if (!['CONFIRMED', 'PROPOSED', 'CANCELLED', 'FINISHED'].includes(status)) throw Object.assign(new Error('Event status is invalid.'), { status: 400 });
   const allowedGroups = new Set(['ALL_BOARD', 'EXECUTIVE_COMMITTEE', 'PRESIDENT', 'PRESIDENT_AND_VICEPRESIDENTS', 'VICEPRESIDENTS', 'VOCALIAS']);
   const list = (key, previous = []) => input[key] === undefined ? previous : [...new Set((Array.isArray(input[key]) ? input[key] : []).map(String).filter(Boolean))];
-  const groups = list('eligibleGroups', safeJson(old?.eligible_groups, ['ALL_BOARD']));
+  const groups = list('eligibleGroups', safeJson(old?.eligible_groups));
   if (groups.some(group => !allowedGroups.has(group))) throw Object.assign(new Error('Event eligibility group is invalid.'), { status: 400 });
   const memberIds = [...new Set([...list('eligibleMemberIds', safeJson(old?.eligible_member_ids)), ...list('primaryMemberIds', safeJson(old?.primary_member_ids)), ...list('substituteMemberIds', safeJson(old?.substitute_member_ids)), ...list('approverMemberIds', safeJson(old?.approver_member_ids))])];
   for (const id of memberIds) if (!db.prepare('SELECT 1 FROM members WHERE id=? AND active=1').get(id)) throw Object.assign(new Error('An event references an inactive or unknown member.'), { status: 400 });
@@ -206,7 +227,7 @@ function validateEventInput(input, old = null) {
 function eventFromRow(row) {
   return {
     id: row.id, title: row.title, organizer: row.organizer, type: row.event_type,
-    description: row.description, startDate: row.start_date, startTime: row.start_time,
+    description: row.description, calendarDescription: row.calendar_description || '', startDate: row.start_date, startTime: row.start_time,
     endDate: row.end_date, endTime: row.end_time, allDay: Boolean(row.all_day),
     location: row.location, url: row.event_url, status: row.status, visibility: row.visibility,
     exportable: Boolean(row.exportable), maxSeats: row.max_seats,
@@ -227,16 +248,12 @@ function attendanceFor(eventId) {
     }));
 }
 function allowedToAttend(event, member) {
-  if (!event.eligibleGroups.length && !event.eligibleMemberIds.length) return false;
-  const direct = event.eligibleMemberIds.includes(member.id) || event.primaryMemberIds.includes(member.id) || event.substituteMemberIds.includes(member.id);
-  const roles = new Set(event.eligibleGroups);
-  const groupMap = {
-    ALL_BOARD: ['PRESIDENT','VP_INSTITUTIONAL','VP_COMMUNICATION','SECRETARY','TREASURER','BOARD_MEMBER'],
-    EXECUTIVE_COMMITTEE: ['PRESIDENT','VP_INSTITUTIONAL','VP_COMMUNICATION','SECRETARY','TREASURER'],
-    PRESIDENT: ['PRESIDENT'], PRESIDENT_AND_VICEPRESIDENTS: ['PRESIDENT','VP_INSTITUTIONAL','VP_COMMUNICATION'],
-    VICEPRESIDENTS: ['VP_INSTITUTIONAL','VP_COMMUNICATION'], VOCALIAS: ['BOARD_MEMBER']
-  };
-  return direct || [...roles].some(group => (groupMap[group] || []).includes(member.roleKey));
+  if (!event.eligibleGroups.length && !event.eligibleMemberIds.length && !event.primaryMemberIds.length && !event.substituteMemberIds.length) return false;
+  const activeTitulares = event.primaryMemberIds.length
+    ? db.prepare(`SELECT member_id FROM attendance WHERE event_id=? AND member_id IN (${event.primaryMemberIds.map(() => '?').join(',')}) AND status IN ('REQUESTED','CONFIRMED')`)
+      .all(event.id, ...event.primaryMemberIds).map(row => row.member_id)
+    : [];
+  return isEventEligible(event, member, activeTitulares);
 }
 function canApprove(event, member) {
   return hasPermission(member, 'approveAttendance') &&
@@ -248,6 +265,62 @@ function canView(event, member) {
 function canUpload(event, member) {
   const ownAttendance = db.prepare(`SELECT status FROM attendance WHERE event_id=? AND member_id=?`).get(event.id, member.id);
   return hasPermission(member, 'uploadMedia') && (allowedToAttend(event, member) || ['REQUESTED','CONFIRMED','ATTENDED'].includes(ownAttendance?.status));
+}
+function driveConfig() {
+  const webhook = process.env.DRIVE_N8N_WEBHOOK_URL;
+  const token = process.env.DRIVE_N8N_WEBHOOK_TOKEN;
+  const rootFolderId = process.env.DRIVE_ROOT_FOLDER_ID;
+  if (!webhook || !token || !rootFolderId) throw Object.assign(new Error('La integración institucional de Drive aún no está configurada.'), { status: 503, code: 'drive_not_configured' });
+  const parsed = new URL(webhook);
+  if ((parsed.protocol !== 'https:' && parsed.hostname !== 'localhost') || parsed.username || parsed.password) throw Object.assign(new Error('El endpoint de Drive debe usar HTTPS y no incluir credenciales en la URL.'), { status: 503, code: 'drive_not_secure' });
+  return { webhook: parsed.toString(), token, rootFolderId };
+}
+async function callDrive(action, { body, headers = {}, signal } = {}) {
+  const cfg = driveConfig();
+  const response = await fetch(cfg.webhook, {
+    method: 'POST', headers: { Authorization: `Bearer ${cfg.token}`, 'X-Agenda-Drive-Action': action, ...headers },
+    body, signal: signal || AbortSignal.timeout(120000), ...(body instanceof fs.ReadStream ? { duplex: 'half' } : {})
+  });
+  const payload = await response.json().catch(() => ({}));
+  if (!response.ok || payload.ok === false) {
+    const storageFull = payload.code === 'storage_full' || payload.reason === 'storageQuotaExceeded';
+    throw Object.assign(new Error(storageFull ? 'Google Drive no tiene espacio disponible para guardar este archivo.' : (payload.message || `Drive devolvió HTTP ${response.status}.`)), { status: storageFull ? 507 : 502, code: storageFull ? 'storage_full' : 'drive_operation_failed' });
+  }
+  return payload;
+}
+function mediaSignature(filePath, extension) {
+  const fd = fs.openSync(filePath, 'r'); const header = Buffer.alloc(32);
+  try { fs.readSync(fd, header, 0, header.length, 0); } finally { fs.closeSync(fd); }
+  return validMediaHeader(header, extension);
+}
+const driveFolderLocks = new Map();
+async function ensureEventDriveFolder(event, actor) {
+  const found = db.prepare('SELECT * FROM drive_event_folders WHERE event_id=?').get(event.id);
+  if (found) return found;
+  if (driveFolderLocks.has(event.id)) return await driveFolderLocks.get(event.id);
+  const pending = (async () => {
+    const existing = db.prepare('SELECT * FROM drive_event_folders WHERE event_id=?').get(event.id);
+    if (existing) return existing;
+    const cfg = driveConfig();
+    const folder = await callDrive('ensure-event-folder', { body: JSON.stringify({
+      rootFolderId: cfg.rootFolderId, eventId: event.id, title: event.title, startDate: event.startDate,
+      folderName: mediaFolderName(event.startDate, event.title)
+    }), headers: { 'Content-Type': 'application/json' } });
+    if (!folder.folderId || !folder.folderUrl) throw Object.assign(new Error('Drive no confirmó la carpeta del evento.'), { status: 502, code: 'drive_folder_invalid_response' });
+    const createdAt = folder.createdAt || new Date().toISOString();
+    try {
+      db.prepare(`INSERT INTO drive_event_folders(event_id,drive_folder_id,folder_url,created_at,linked_by) VALUES(?,?,?,?,?)`)
+        .run(event.id, String(folder.folderId), String(folder.folderUrl), createdAt, actor.id);
+    } catch (e) {
+      const winner = db.prepare('SELECT * FROM drive_event_folders WHERE event_id=?').get(event.id);
+      if (!winner) throw e;
+      return winner;
+    }
+    audit(actor, 'drive_event_folder_created', 'event', event.id, { driveFolderId: String(folder.folderId) });
+    return db.prepare('SELECT * FROM drive_event_folders WHERE event_id=?').get(event.id);
+  })();
+  driveFolderLocks.set(event.id, pending);
+  try { return await pending; } finally { driveFolderLocks.delete(event.id); }
 }
 function normalizeEventInput(input, actor, old = null) {
   const title = String(input.title ?? old?.title ?? '').trim();
@@ -264,6 +337,7 @@ function normalizeEventInput(input, actor, old = null) {
     organizer: String(input.organizer ?? old?.organizer ?? '').slice(0, 200),
     event_type: String(input.type ?? old?.event_type ?? 'Institucional').slice(0, 80),
     description: String(input.description ?? old?.description ?? '').slice(0, 5000),
+    calendar_description: String(input.calendarDescription ?? old?.calendar_description ?? '').slice(0, 2000),
     start_date: startDate, start_time: parseTime(input.startTime ?? old?.start_time),
     end_date: endDate || startDate, end_time: parseTime(input.endTime ?? old?.end_time),
     all_day: (input.allDay ?? Boolean(old?.all_day)) ? 1 : 0,
@@ -273,7 +347,7 @@ function normalizeEventInput(input, actor, old = null) {
     visibility,
     exportable: (input.exportable ?? Boolean(old?.exportable ?? (visibility !== 'RESTRICTED'))) ? 1 : 0,
     max_seats: maxSeats,
-    eligible_groups: JSON.stringify(arr('eligibleGroups', safeJson(old?.eligible_groups, ['ALL_BOARD']))),
+    eligible_groups: JSON.stringify(arr('eligibleGroups', safeJson(old?.eligible_groups))),
     eligible_member_ids: JSON.stringify(arr('eligibleMemberIds', safeJson(old?.eligible_member_ids))),
     primary_member_ids: JSON.stringify(arr('primaryMemberIds', safeJson(old?.primary_member_ids))),
     substitute_member_ids: JSON.stringify(arr('substituteMemberIds', safeJson(old?.substitute_member_ids))),
@@ -287,9 +361,9 @@ function normalizeEventInput(input, actor, old = null) {
   };
 }
 function saveEvent(row) {
-  db.prepare(`INSERT INTO events(id,title,organizer,event_type,description,start_date,start_time,end_date,end_time,all_day,location,event_url,status,visibility,exportable,max_seats,eligible_groups,eligible_member_ids,primary_member_ids,substitute_member_ids,approval_required,approver_role_keys,approver_member_ids,registration_deadline,created_by,created_at,updated_at,cancelled_at)
-  VALUES(@id,@title,@organizer,@event_type,@description,@start_date,@start_time,@end_date,@end_time,@all_day,@location,@event_url,@status,@visibility,@exportable,@max_seats,@eligible_groups,@eligible_member_ids,@primary_member_ids,@substitute_member_ids,@approval_required,@approver_role_keys,@approver_member_ids,@registration_deadline,@created_by,@created_at,@updated_at,@cancelled_at)
-  ON CONFLICT(id) DO UPDATE SET title=excluded.title,organizer=excluded.organizer,event_type=excluded.event_type,description=excluded.description,start_date=excluded.start_date,start_time=excluded.start_time,end_date=excluded.end_date,end_time=excluded.end_time,all_day=excluded.all_day,location=excluded.location,event_url=excluded.event_url,status=excluded.status,visibility=excluded.visibility,exportable=excluded.exportable,max_seats=excluded.max_seats,eligible_groups=excluded.eligible_groups,eligible_member_ids=excluded.eligible_member_ids,primary_member_ids=excluded.primary_member_ids,substitute_member_ids=excluded.substitute_member_ids,approval_required=excluded.approval_required,approver_role_keys=excluded.approver_role_keys,approver_member_ids=excluded.approver_member_ids,registration_deadline=excluded.registration_deadline,updated_at=excluded.updated_at,cancelled_at=excluded.cancelled_at`).run(row);
+  db.prepare(`INSERT INTO events(id,title,organizer,event_type,description,calendar_description,start_date,start_time,end_date,end_time,all_day,location,event_url,status,visibility,exportable,max_seats,eligible_groups,eligible_member_ids,primary_member_ids,substitute_member_ids,approval_required,approver_role_keys,approver_member_ids,registration_deadline,created_by,created_at,updated_at,cancelled_at)
+  VALUES(@id,@title,@organizer,@event_type,@description,@calendar_description,@start_date,@start_time,@end_date,@end_time,@all_day,@location,@event_url,@status,@visibility,@exportable,@max_seats,@eligible_groups,@eligible_member_ids,@primary_member_ids,@substitute_member_ids,@approval_required,@approver_role_keys,@approver_member_ids,@registration_deadline,@created_by,@created_at,@updated_at,@cancelled_at)
+  ON CONFLICT(id) DO UPDATE SET title=excluded.title,organizer=excluded.organizer,event_type=excluded.event_type,description=excluded.description,calendar_description=excluded.calendar_description,start_date=excluded.start_date,start_time=excluded.start_time,end_date=excluded.end_date,end_time=excluded.end_time,all_day=excluded.all_day,location=excluded.location,event_url=excluded.event_url,status=excluded.status,visibility=excluded.visibility,exportable=excluded.exportable,max_seats=excluded.max_seats,eligible_groups=excluded.eligible_groups,eligible_member_ids=excluded.eligible_member_ids,primary_member_ids=excluded.primary_member_ids,substitute_member_ids=excluded.substitute_member_ids,approval_required=excluded.approval_required,approver_role_keys=excluded.approver_role_keys,approver_member_ids=excluded.approver_member_ids,registration_deadline=excluded.registration_deadline,updated_at=excluded.updated_at,cancelled_at=excluded.cancelled_at`).run(row);
 }
 function upsertMember(row) {
   const role = mapRole(row.cargo || row.role_key);
@@ -364,7 +438,9 @@ async function handleApi(req, res, url) {
 
   if (req.method === 'GET' && url.pathname === '/api/team') {
     if (!isAdmin(member)) return error(res, 403, 'Solo administración puede consultar y gestionar los accesos.', 'forbidden');
-    return jsonResponse(res, 200, { ok: true, members: db.prepare('SELECT id,name,email,role_key,active,(password_hash IS NOT NULL) AS hasCredentials FROM members ORDER BY name').all() });
+    const members = db.prepare('SELECT id,name,email,role_key,active,(password_hash IS NOT NULL) AS hasCredentials FROM members ORDER BY name').all()
+      .map(row => ({ ...row, permissions: Object.fromEntries(Object.keys(ROLE_DEFAULTS.PRESIDENT).map(permission => [permission, hasPermission({ id: row.id, roleKey: row.role_key }, permission)])) }));
+    return jsonResponse(res, 200, { ok: true, members });
   }
   if (req.method === 'POST' && url.pathname === '/api/admin/import-legacy') {
     if (!isAdmin(member)) return error(res, 403, 'Solo administración puede importar datos.', 'forbidden');
@@ -382,7 +458,7 @@ async function handleApi(req, res, url) {
           type: row.tipo_evento, startDate: row.fecha_inicio, startTime: row.hora_inicio,
           endDate: row.fecha_fin, endTime: row.hora_fin, location: row.lugar, url: row.enlace_evento,
           maxSeats: row.plazas_representacion, status: String(row.estado || '').toUpperCase() === 'CANCELADO' ? 'CANCELLED' : 'CONFIRMED',
-          description: row.observaciones, eligibleGroups: ['ALL_BOARD'] }, member, old);
+          description: row.observaciones, eligibleGroups: [] }, member, old);
         saveEvent(normalized);
       }
       for (const row of payload.respuestas || []) if (row.id_evento && row.id_integrante && db.prepare('SELECT 1 FROM events WHERE id=?').get(String(row.id_evento)) && db.prepare('SELECT 1 FROM members WHERE id=?').get(String(row.id_integrante))) {
@@ -404,6 +480,7 @@ async function handleApi(req, res, url) {
     if (!target) return error(res, 404, 'No se encontró la integrante.', 'member_not_found');
     const { salt, hash } = passwordHash(password);
     db.prepare('UPDATE members SET password_salt=?,password_hash=?,updated_at=? WHERE id=?').run(salt, hash, new Date().toISOString(), id);
+    db.prepare('DELETE FROM sessions WHERE member_id=?').run(id);
     audit(member, 'set_credentials', 'member', id);
     return jsonResponse(res, 200, { ok: true });
   }
@@ -413,6 +490,8 @@ async function handleApi(req, res, url) {
     if (!Object.hasOwn(ROLE_DEFAULTS, body.roleKey) || body.roleKey === 'SYSTEM_ADMIN') return error(res, 400, 'El rol seleccionado no es válido.', 'invalid_role');
     const active = body.active === false ? 0 : 1;
     db.prepare('UPDATE members SET role_key=?,active=?,updated_at=? WHERE id=?').run(body.roleKey, active, new Date().toISOString(), id);
+    db.prepare('DELETE FROM member_permission_overrides WHERE member_id=?').run(id);
+    db.prepare('DELETE FROM sessions WHERE member_id=?').run(id);
     audit(member, 'update_member_role', 'member', id, { roleKey: body.roleKey, active: Boolean(active) });
     return jsonResponse(res, 200, { ok: true });
   }
@@ -435,13 +514,162 @@ async function handleApi(req, res, url) {
 
   if (req.method === 'GET' && url.pathname === '/api/events') {
     const rows = db.prepare('SELECT * FROM events ORDER BY start_date,start_time').all().map(eventFromRow).filter(ev => canView(ev, member));
-    return jsonResponse(res, 200, { ok: true, events: rows.map(ev => ({ ...ev, attendance: attendanceFor(ev.id).filter(a => hasPermission(member, 'manageEvents') || a.memberId === member.id || ev.visibility === 'GENERAL') })) });
+    return jsonResponse(res, 200, { ok: true, events: rows.map(ev => {
+      const attendance = attendanceFor(ev.id);
+      const canManage = hasPermission(member, 'manageEvents');
+      const canApproveAttendance = canApprove(ev, member);
+      const canAttend = allowedToAttend(ev, member);
+      const titularPresident = ev.primaryMemberIds.some(id => db.prepare('SELECT 1 FROM members WHERE id=? AND role_key=?').get(id, 'PRESIDENT'));
+      return {
+        ...ev,
+        eligibleMemberIds: canManage ? ev.eligibleMemberIds : [],
+        primaryMemberIds: canManage ? ev.primaryMemberIds : [],
+        substituteMemberIds: canManage ? ev.substituteMemberIds : [],
+        approverMemberIds: canManage ? ev.approverMemberIds : [],
+        canAttend,
+        attendanceMessage: canAttend ? 'Puedes asistir a este evento.' : titularPresident ? 'Evento reservado a la presidenta; podrá asistir una sustituta autorizada si ella no puede.' : 'Evento reservado a las personas autorizadas.',
+        canUploadMedia: ev.status !== 'CANCELLED' && canUpload(ev, member),
+        canManage,
+        canApprove: canApproveAttendance,
+        attendanceCount: activeSeatCount(attendance.map(item => item.status)),
+        attendance: attendance.filter(item => canManage || canApproveAttendance || item.memberId === member.id)
+      };
+    }) });
+  }
+  if (req.method === 'GET' && url.pathname === '/api/events/eligible-members') {
+    if (!hasPermission(member, 'manageEvents')) return error(res, 403, 'No tienes permiso para configurar eventos.', 'forbidden');
+    const members = db.prepare('SELECT id,name,role_key FROM members WHERE active=1 ORDER BY name').all()
+      .map(row => ({ id: row.id, name: row.name, roleKey: row.role_key }));
+    return jsonResponse(res, 200, { ok: true, members });
   }
   if (req.method === 'POST' && url.pathname === '/api/events') {
     if (!hasPermission(member, 'manageEvents')) return error(res, 403, 'No tienes permiso para crear eventos.', 'forbidden');
     const body = await readJson(req); validateEventInput(body); const row = normalizeEventInput(body, member);
     saveEvent(row); audit(member, 'create_event', 'event', row.id);
     return jsonResponse(res, 201, { ok: true, event: eventFromRow(db.prepare('SELECT * FROM events WHERE id=?').get(row.id)) });
+  }
+  const mediaCollection = url.pathname.match(/^\/api\/events\/([^/]+)\/media$/);
+  if (mediaCollection) {
+    const eventId = decodeURIComponent(mediaCollection[1]);
+    const row = db.prepare('SELECT * FROM events WHERE id=?').get(eventId);
+    if (!row) return error(res, 404, 'No se encontró el evento.', 'event_not_found');
+    const event = eventFromRow(row);
+    if (!canView(event, member)) return error(res, 404, 'No se encontró el evento.', 'event_not_found');
+    if (req.method === 'GET') {
+      if (!canUpload(event, member) && !hasPermission(member, 'manageEvents') && !hasPermission(member, 'linkDriveFolder')) return error(res, 403, 'No tienes autorización para consultar el material de este evento.', 'media_view_forbidden');
+      const files = db.prepare(`SELECT id,original_name,mime_type,size_bytes,uploaded_at,upload_status FROM media_files WHERE event_id=? AND upload_status='STORED' ORDER BY uploaded_at DESC`).all(eventId);
+      const pending = canUpload(event, member) ? db.prepare(`SELECT id,original_name,size_bytes,received_bytes FROM drive_upload_sessions WHERE event_id=? AND member_id=? AND status='UPLOADING' ORDER BY created_at`).all(eventId, member.id) : [];
+      return jsonResponse(res, 200, { ok: true, files, pending, canUpload: event.status !== 'CANCELLED' && canUpload(event, member), canLinkFolder: hasPermission(member, 'linkDriveFolder') });
+    }
+    if (req.method === 'POST') {
+      if (event.status === 'CANCELLED' || !canUpload(event, member)) return error(res, 403, 'No tienes autorización para subir material de este evento.', 'media_upload_forbidden');
+      const body = await readJson(req);
+      const originalName = safeMediaName(body.name);
+      let mediaType;
+      try { mediaType = mediaTypeFor(originalName, String(body.type || '').toLowerCase()); }
+      catch (e) { return error(res, e.status || 415, e.message, 'unsupported_media_type'); }
+      const { extension, mimeType } = mediaType;
+      const size = Number(body.size);
+      if (!Number.isSafeInteger(size) || size < 12 || size > MAX_MEDIA_BYTES) return error(res, 413, `El archivo supera el límite configurado (${Math.round(MAX_MEDIA_BYTES / 1024 / 1024)} MB) o no es válido.`, 'media_size_invalid');
+      const id = crypto.randomUUID(); const now = new Date().toISOString();
+      db.prepare(`INSERT INTO drive_upload_sessions(id,event_id,member_id,original_name,extension,mime_type,size_bytes,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?)`)
+        .run(id, eventId, member.id, originalName, extension, mimeType, size, now, now);
+      fs.closeSync(fs.openSync(path.join(UPLOAD_DIR, id), 'wx'));
+      audit(member, 'media_upload_started', 'event', eventId, { uploadId: id, size });
+      return jsonResponse(res, 201, { ok: true, uploadId: id, chunkBytes: MAX_MEDIA_CHUNK_BYTES });
+    }
+  }
+  const mediaChunk = url.pathname.match(/^\/api\/events\/([^/]+)\/media\/uploads\/([^/]+)$/);
+  if (mediaChunk && req.method === 'GET') {
+    const eventId = decodeURIComponent(mediaChunk[1]); const uploadId = decodeURIComponent(mediaChunk[2]);
+    const session = db.prepare(`SELECT received_bytes,size_bytes FROM drive_upload_sessions WHERE id=? AND event_id=? AND member_id=? AND status='UPLOADING'`).get(uploadId, eventId, member.id);
+    if (!session) return error(res, 404, 'No se encontró esta subida.', 'upload_not_found');
+    const eventRow = db.prepare('SELECT * FROM events WHERE id=?').get(eventId);
+    if (!eventRow || !canUpload(eventFromRow(eventRow), member)) return error(res, 403, 'Ya no tienes autorización para continuar la subida.', 'media_upload_forbidden');
+    return jsonResponse(res, 200, { ok: true, receivedBytes: session.received_bytes, sizeBytes: session.size_bytes });
+  }
+  if (mediaChunk && req.method === 'PUT') {
+    const eventId = decodeURIComponent(mediaChunk[1]); const uploadId = decodeURIComponent(mediaChunk[2]);
+    const eventRow = db.prepare('SELECT * FROM events WHERE id=?').get(eventId);
+    const session = db.prepare(`SELECT * FROM drive_upload_sessions WHERE id=? AND event_id=? AND member_id=? AND status='UPLOADING'`).get(uploadId, eventId, member.id);
+    if (!eventRow || !session) return error(res, 404, 'No se encontró esta subida.', 'upload_not_found');
+    const event = eventFromRow(eventRow);
+    if (event.status === 'CANCELLED' || !canUpload(event, member)) return error(res, 403, 'Ya no tienes autorización para subir material de este evento.', 'media_upload_forbidden');
+    const match = String(req.headers['content-range'] || '').match(/^bytes (\d+)-(\d+)\/(\d+)$/);
+    if (!match) return error(res, 400, 'Falta un Content-Range válido.', 'invalid_chunk_range');
+    const start = Number(match[1]), end = Number(match[2]), total = Number(match[3]);
+    if (start > session.received_bytes || total !== session.size_bytes || end < start || end - start + 1 > MAX_MEDIA_CHUNK_BYTES) return error(res, 409, 'El fragmento no coincide con el progreso guardado. Reintenta desde el último fragmento confirmado.', 'chunk_offset_mismatch');
+    const chunk = await readBody(req, MAX_MEDIA_CHUNK_BYTES);
+    if (chunk.length !== end - start + 1) return error(res, 400, 'El tamaño del fragmento no coincide con Content-Range.', 'chunk_size_mismatch');
+    const uploadPath = path.join(UPLOAD_DIR, uploadId);
+    const currentSize = fs.statSync(uploadPath).size;
+    if (start < session.received_bytes) {
+      const fd = fs.openSync(uploadPath, 'r'); const previous = Buffer.alloc(chunk.length);
+      try { fs.readSync(fd, previous, 0, previous.length, start); } finally { fs.closeSync(fd); }
+      if (!previous.equals(chunk)) return error(res, 409, 'El fragmento repetido no coincide con el contenido guardado.', 'chunk_retry_conflict');
+    } else if (currentSize === end + 1 && start === session.received_bytes) {
+      const fd = fs.openSync(uploadPath, 'r'); const previous = Buffer.alloc(chunk.length);
+      try { fs.readSync(fd, previous, 0, previous.length, start); } finally { fs.closeSync(fd); }
+      if (!previous.equals(chunk)) return error(res, 409, 'El fragmento repetido no coincide con el contenido guardado.', 'chunk_retry_conflict');
+    } else if (currentSize === start) fs.appendFileSync(uploadPath, chunk, { flag: 'a' });
+    else return error(res, 409, 'La subida necesita reanudarse desde el último fragmento confirmado.', 'chunk_offset_mismatch');
+    const received = Math.max(session.received_bytes, start + chunk.length); const now = new Date().toISOString();
+    db.prepare('UPDATE drive_upload_sessions SET received_bytes=?,updated_at=? WHERE id=? AND received_bytes=?').run(received, now, uploadId, session.received_bytes);
+    return jsonResponse(res, 200, { ok: true, receivedBytes: received, complete: received === total });
+  }
+  const mediaComplete = url.pathname.match(/^\/api\/events\/([^/]+)\/media\/uploads\/([^/]+)\/complete$/);
+  if (mediaComplete && req.method === 'POST') {
+    const eventId = decodeURIComponent(mediaComplete[1]); const uploadId = decodeURIComponent(mediaComplete[2]);
+    const eventRow = db.prepare('SELECT * FROM events WHERE id=?').get(eventId);
+    const storedFile = db.prepare(`SELECT id,original_name,mime_type,size_bytes,uploaded_at,upload_status FROM media_files WHERE id=? AND event_id=? AND uploaded_by=? AND upload_status='STORED'`).get(uploadId, eventId, member.id);
+    if (storedFile) return jsonResponse(res, 200, { ok: true, file: { id: storedFile.id, name: storedFile.original_name, mimeType: storedFile.mime_type, sizeBytes: storedFile.size_bytes, uploadedAt: storedFile.uploaded_at, status: 'STORED' } });
+    const session = db.prepare(`SELECT * FROM drive_upload_sessions WHERE id=? AND event_id=? AND member_id=? AND status='UPLOADING'`).get(uploadId, eventId, member.id);
+    if (!eventRow || !session) return error(res, 404, 'No se encontró esta subida.', 'upload_not_found');
+    const event = eventFromRow(eventRow);
+    if (event.status === 'CANCELLED' || !canUpload(event, member)) return error(res, 403, 'Ya no tienes autorización para subir material de este evento.', 'media_upload_forbidden');
+    if (session.received_bytes !== session.size_bytes) return error(res, 409, 'La subida está incompleta.', 'upload_incomplete');
+    const tempPath = path.join(UPLOAD_DIR, uploadId);
+    if (!mediaSignature(tempPath, session.extension)) return error(res, 415, 'El contenido real del archivo no coincide con una fotografía o vídeo admitido.', 'media_signature_invalid');
+    const quota = await callDrive('check-storage', { body: JSON.stringify({ requiredBytes: session.size_bytes }), headers: { 'Content-Type': 'application/json' } });
+    if (Number.isFinite(Number(quota.availableBytes)) && Number(quota.availableBytes) < session.size_bytes) return error(res, 507, 'El espacio disponible en Google Drive no es suficiente para este archivo.', 'storage_full');
+    const folder = await ensureEventDriveFolder(event, member);
+    const file = await callDrive('upload-event-media', {
+      body: fs.createReadStream(tempPath),
+      headers: {
+        'Content-Type': session.mime_type,
+        'Content-Length': String(session.size_bytes),
+        'X-Drive-Folder-Id': folder.drive_folder_id,
+        'X-Upload-Id': uploadId,
+        'X-Event-Id': event.id,
+        'X-Original-Name': Buffer.from(session.original_name, 'utf8').toString('base64url'),
+        'X-Upload-Mime-Type': session.mime_type,
+        'X-Upload-Size': String(session.size_bytes)
+      }
+    });
+    if (!file.fileId) throw Object.assign(new Error('Drive no confirmó que el archivo se haya guardado.'), { status: 502, code: 'drive_upload_unconfirmed' });
+    const now = new Date().toISOString();
+    db.prepare(`INSERT INTO media_files(id,event_id,drive_file_id,original_name,mime_type,size_bytes,uploaded_by,uploaded_at,upload_status) VALUES(?,?,?,?,?,?,?,?, 'STORED')`)
+      .run(uploadId, eventId, String(file.fileId), session.original_name, session.mime_type, session.size_bytes, member.id, now);
+    db.prepare(`UPDATE drive_upload_sessions SET status='STORED',updated_at=? WHERE id=?`).run(now, uploadId);
+    fs.rmSync(tempPath, { force: true });
+    audit(member, 'media_upload_stored', 'event', eventId, { uploadId, driveFileId: String(file.fileId), size: session.size_bytes });
+    return jsonResponse(res, 201, { ok: true, file: { id: uploadId, name: session.original_name, mimeType: session.mime_type, sizeBytes: session.size_bytes, uploadedAt: now, status: 'STORED' } });
+  }
+  const linkFolder = url.pathname.match(/^\/api\/events\/([^/]+)\/drive-folder$/);
+  if (linkFolder && req.method === 'POST') {
+    if (!hasPermission(member, 'linkDriveFolder')) return error(res, 403, 'No tienes permiso para vincular carpetas institucionales.', 'forbidden');
+    const eventId = decodeURIComponent(linkFolder[1]); const row = db.prepare('SELECT * FROM events WHERE id=?').get(eventId);
+    if (!row) return error(res, 404, 'No se encontró el evento.', 'event_not_found');
+    const body = await readJson(req); const driveFolderId = String(body.folderId || '').trim();
+    if (!/^[\w-]{10,}$/.test(driveFolderId)) return error(res, 400, 'El identificador de Drive no es válido.', 'invalid_folder_id');
+    const cfg = driveConfig();
+    const verified = await callDrive('verify-event-folder', { body: JSON.stringify({ rootFolderId: cfg.rootFolderId, folderId: driveFolderId }), headers: { 'Content-Type': 'application/json' } });
+    if (!verified.folderId || verified.folderId !== driveFolderId || !verified.folderUrl) return error(res, 400, 'La carpeta no se encuentra bajo la carpeta institucional autorizada.', 'folder_outside_root');
+    db.prepare(`INSERT INTO drive_event_folders(event_id,drive_folder_id,folder_url,created_at,linked_by) VALUES(?,?,?,?,?)
+      ON CONFLICT(event_id) DO UPDATE SET drive_folder_id=excluded.drive_folder_id,folder_url=excluded.folder_url,created_at=excluded.created_at,linked_by=excluded.linked_by`)
+      .run(eventId, driveFolderId, verified.folderUrl, verified.createdAt || new Date().toISOString(), member.id);
+    audit(member, 'drive_event_folder_linked', 'event', eventId, { driveFolderId });
+    return jsonResponse(res, 200, { ok: true, folderUrl: verified.folderUrl });
   }
   const eventMatch = url.pathname.match(/^\/api\/events\/([^/]+)$/);
   if (eventMatch && req.method === 'PUT') {
@@ -470,12 +698,15 @@ async function handleApi(req, res, url) {
     try {
       const current = db.prepare('SELECT * FROM attendance WHERE event_id=? AND member_id=?').get(id, member.id);
       if (body.action === 'cancel') {
+        if (event.registrationDeadline && new Date(event.registrationDeadline) < new Date()) {
+          db.exec('ROLLBACK'); return error(res, 409, 'Ha finalizado el plazo para cancelar la inscripcion.', 'cancellation_closed');
+        }
         if (!current || !['REQUESTED','CONFIRMED'].includes(current.status)) { db.exec('ROLLBACK'); return error(res, 409, 'No tienes una inscripción activa que puedas cancelar.', 'no_active_attendance'); }
         db.prepare(`UPDATE attendance SET status='CANCELLED',updated_at=? WHERE event_id=? AND member_id=?`).run(now, id, member.id);
       } else {
         if (current && ['REQUESTED','CONFIRMED'].includes(current.status)) { db.exec('ROLLBACK'); return error(res, 409, current.status === 'CONFIRMED' ? 'Tu asistencia ya está confirmada.' : 'Tu solicitud está pendiente de confirmación.', 'already_registered'); }
         if (event.maxSeats !== null) {
-          const used = db.prepare(`SELECT COUNT(*) n FROM attendance WHERE event_id=? AND status IN ('REQUESTED','CONFIRMED')`).get(id).n;
+          const used = activeSeatCount(db.prepare('SELECT status FROM attendance WHERE event_id=?').all(id).map(row => row.status));
           if (used >= event.maxSeats) { db.exec('ROLLBACK'); return error(res, 409, 'Este evento ha alcanzado el número máximo de asistentes.', 'event_full'); }
         }
         const status = event.approvalRequired ? 'REQUESTED' : 'CONFIRMED';
@@ -494,13 +725,18 @@ async function handleApi(req, res, url) {
     const eventRow = db.prepare('SELECT * FROM events WHERE id=?').get(id); if (!eventRow) return error(res, 404, 'No se encontró el evento.', 'event_not_found');
     const event = eventFromRow(eventRow); if (!canApprove(event, member)) return error(res, 403, 'No tienes permiso para confirmar esta asistencia.', 'forbidden');
     const action = attendanceAction[3]; const now = new Date().toISOString();
-    const status = action === 'approve' ? 'CONFIRMED' : action === 'reject' ? 'REJECTED' : 'ATTENDED';
     const tx = db.prepare('BEGIN IMMEDIATE'); tx.run();
     try {
       const record = db.prepare('SELECT * FROM attendance WHERE event_id=? AND member_id=?').get(id, memberId);
       if (!record) { db.exec('ROLLBACK'); return error(res, 404, 'No existe solicitud de asistencia.', 'attendance_not_found'); }
+      const status = attendanceTransition(action, record.status);
+      if (!status) { db.exec('ROLLBACK'); return error(res, 409, 'El estado de asistencia ya no permite esta acción.', 'invalid_attendance_transition'); }
+      const target = db.prepare('SELECT id,role_key,active FROM members WHERE id=?').get(memberId);
+      if (!target?.active || (status === 'CONFIRMED' && !allowedToAttend(event, { id: target.id, roleKey: target.role_key }))) {
+        db.exec('ROLLBACK'); return error(res, 409, 'La integrante ya no está autorizada para asistir a este evento.', 'attendance_no_longer_eligible');
+      }
       if (status === 'CONFIRMED' && event.maxSeats !== null) {
-        const used = db.prepare(`SELECT COUNT(*) n FROM attendance WHERE event_id=? AND status='CONFIRMED' AND member_id<>?`).get(id, memberId).n;
+        const used = activeSeatCount(db.prepare('SELECT status FROM attendance WHERE event_id=? AND member_id<>?').all(id, memberId).map(row => row.status));
         if (used >= event.maxSeats) { db.exec('ROLLBACK'); return error(res, 409, 'Este evento ha alcanzado el número máximo de asistentes.', 'event_full'); }
       }
       db.prepare('UPDATE attendance SET status=?,approved_by=?,updated_at=?,attended_at=? WHERE event_id=? AND member_id=?')
@@ -517,7 +753,7 @@ async function handleApi(req, res, url) {
     if (!row) return error(res, 404, 'Event not found.', 'event_not_found');
     const event = eventFromRow(row);
     if (!canView(event, member)) return error(res, 404, 'Event not found.', 'event_not_found');
-    if (!event.exportable || event.status === 'CANCELLED') return error(res, 409, 'This event is unavailable for export.', 'not_exportable');
+    if (!event.exportable || event.status === 'CANCELLED' || event.visibility === 'RESTRICTED') return error(res, 409, 'This event is unavailable for export.', 'not_exportable');
     const calendar = makeIcs(event);
     const safeFileId = Buffer.from(String(event.id), 'utf8').toString('base64url');
     res.writeHead(200, { 'Content-Type': 'text/calendar; charset=utf-8', 'Content-Disposition': `attachment; filename="evento-${safeFileId}.ics"`, 'Cache-Control': 'private, no-store', 'X-Content-Type-Options': 'nosniff' });

@@ -30,6 +30,7 @@ export function makeIcs(event) {
   ];
   // Deliberately omit internal event notes from exports; legacy observations may be sensitive.
   if (event.location) lines.push(`LOCATION:${escapeIcs(event.location)}`);
+  if (event.calendarDescription) lines.push(`DESCRIPTION:${escapeIcs(event.calendarDescription)}`);
 
   if (event.allDay) {
     const endExclusive = addCalendarDay(event.endDate || event.startDate);
