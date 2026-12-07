@@ -509,9 +509,9 @@ async function handleApi(req, res, url) {
     if (!isAdmin(member)) return error(res, 403, 'Solo administración puede cambiar roles.', 'forbidden');
     const id = decodeURIComponent(url.pathname.split('/')[4]); const body = await readJson(req);
     if (!Object.hasOwn(ROLE_DEFAULTS, body.roleKey) || body.roleKey === 'SYSTEM_ADMIN') return error(res, 400, 'El rol seleccionado no es válido.', 'invalid_role');
-    const active = body.active === false ? 0 : 1;
+    const target = db.prepare('SELECT role_key FROM members WHERE id=?').get(id); if (!target) return error(res, 404, 'No se encontró la integrante.', 'member_not_found'); if (target.role_key === 'SYSTEM_ADMIN') return error(res, 403, 'La cuenta de administración del sistema está protegida.', 'protected_system_admin'); const active = body.active === false ? 0 : 1;
     db.prepare('UPDATE members SET role_key=?,active=?,updated_at=? WHERE id=?').run(body.roleKey, active, new Date().toISOString(), id);
-    db.prepare('DELETE FROM member_permission_overrides WHERE member_id=?').run(id);
+    
     db.prepare('DELETE FROM sessions WHERE member_id=?').run(id);
     audit(member, 'update_member_role', 'member', id, { roleKey: body.roleKey, active: Boolean(active) });
     return jsonResponse(res, 200, { ok: true });
