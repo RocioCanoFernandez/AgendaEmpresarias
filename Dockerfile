@@ -6,6 +6,7 @@ COPY server.mjs ./
 COPY calendar.mjs ./
 COPY media.mjs ./
 COPY dist ./dist
+COPY index.html app.js styles.css ./dist/
 RUN npm install --omit=dev \
     && cp node_modules/add-to-calendar-button/dist/atcb.min.js dist/atcb.min.js \
     && mkdir -p /data && chown -R node:node /app /data
