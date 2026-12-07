@@ -5,6 +5,7 @@ COPY package.json ./
 COPY server.mjs ./
 COPY calendar.mjs ./
 COPY media.mjs ./
+COPY policy.mjs ./
 COPY dist ./dist
 COPY index.html app.js styles.css ./dist/
 RUN npm install --omit=dev \
